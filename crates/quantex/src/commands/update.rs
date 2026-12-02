@@ -115,7 +115,7 @@ enum Execution {
     UpToDate {
         version: Option<String>,
     },
-    ProviderFailed,
+    ProviderFailed(String),
     TimedOut,
     Cancelled,
     Unsatisfied(String),
@@ -249,7 +249,7 @@ fn mutation_failure(failure: MutationFailure) -> Execution {
     match failure {
         MutationFailure::TimedOut => Execution::TimedOut,
         MutationFailure::Cancelled => Execution::Cancelled,
-        MutationFailure::Failed(_) => Execution::ProviderFailed,
+        MutationFailure::Failed(reason) => Execution::ProviderFailed(reason),
     }
 }
 
@@ -262,6 +262,10 @@ fn execute(ctx: &Context, plan: &Plan) -> Execution {
     }
     if ctx.is_cancelled() {
         return Execution::Cancelled;
+    }
+    if ctx.deadline_passed() {
+        ctx.mark_deadline_hit();
+        return Execution::TimedOut;
     }
     let dir = ctx.quantex_dir();
     let _lock = match store::acquire_lock(&dir, LIFECYCLE_LOCK, &["agent-lifecycle"]) {
@@ -291,6 +295,7 @@ fn execute(ctx: &Context, plan: &Plan) -> Execution {
             plan.strategy_label()
         ),
     );
+    checkpoint_active(ctx, plan);
     let ran = match &plan.strategy {
         Strategy::Managed { .. } => run_provider_update(ctx, &plan.binding),
         Strategy::SelfUpdate { before_version, .. } if agent.name == "devin" => {
@@ -498,7 +503,9 @@ fn result_item(ctx: &Context, agent: &Agent, planning: &Planning, execution: Opt
         Execution::TimedOut => base("failed")
             .set("message", Some(timed_out_message(ctx)))
             .set("strategy", strategy),
-        Execution::ProviderFailed => base("failed").set("strategy", strategy),
+        Execution::ProviderFailed(reason) => base("failed")
+            .set("strategy", strategy)
+            .set("message", Some(reason.clone())),
         Execution::Unsatisfied(reason) => base("failed")
             .set("message", Some(reason.clone()))
             .set("strategy", strategy),
@@ -589,10 +596,12 @@ fn plan_single(ctx: &Context, input: &str) -> Result<Planning, Outcome> {
 
 fn update_single(ctx: &Context, agent: &'static Agent) -> Outcome {
     let target = Target::agent(&agent.name);
+    checkpoint_planning(ctx, "single", vec![agent]);
     let planning = match plan_single(ctx, &agent.name) {
         Ok(planning) => planning,
         Err(outcome) => return outcome,
     };
+    checkpoint_batch(ctx, "single", &[(agent.name.clone(), planning.clone())], &[], 0, &[]);
     let execution = match &planning {
         Planning::Planned(plan) => Some(execute(ctx, plan)),
         _ => None,
@@ -692,6 +701,15 @@ fn plan_all(ctx: &Context, scope: &str) -> Result<Vec<(String, Planning)>, Outco
     };
     names.sort();
     names.dedup();
+    checkpoint_planning(
+        ctx,
+        scope,
+        names
+            .iter()
+            .filter(|name| state.installed_agents.contains_key(*name))
+            .filter_map(|name| catalog::find(name))
+            .collect(),
+    );
     let planned: Vec<(String, Planning)> = std::thread::scope(|threads| {
         let handles: Vec<_> = names
             .iter()
@@ -706,6 +724,79 @@ fn plan_all(ctx: &Context, scope: &str) -> Result<Vec<(String, Planning)>, Outco
         .into_iter()
         .filter(|(_, planning)| !catalog_only_absent(planning))
         .collect())
+}
+
+fn checkpoint_planning(ctx: &Context, scope: &str, agents: Vec<&Agent>) {
+    let rows: Vec<_> = agents
+        .iter()
+        .map(|agent| {
+            Item::new(&agent.display_name, &agent.name, "failed")
+                .set(
+                    "message",
+                    Some("Update was not started: command interrupted during planning."),
+                )
+                .into_value()
+        })
+        .collect();
+    ctx.record_progress(
+        Outcome::success("update", Some(any_agent()), json!({"results":rows,"scope":scope})).with_human(render),
+    );
+}
+
+/// Keep completed rows intact and make unfinished work explicit without claiming success.
+fn checkpoint_batch(
+    ctx: &Context,
+    scope: &str,
+    targets: &[(String, Planning)],
+    completed: &[Value],
+    next: usize,
+    warnings: &[Warning],
+) {
+    let mut rows = completed.to_vec();
+    for (name, planning) in &targets[next..] {
+        let Some(agent) = catalog::find(name) else { continue };
+        if matches!(
+            planning,
+            Planning::Blocked {
+                category: Blocked::StaleState,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let item = match planning {
+            Planning::Planned(plan) if plan.decision == Decision::Upgrade => {
+                Item::new(&agent.display_name, name, "failed")
+                    .set("installedVersion", installed_version(&plan.before))
+                    .set("latestVersion", plan.latest_version())
+                    .set("strategy", Some(plan.strategy_label()))
+                    .set(
+                        "message",
+                        Some("Update was not started before the command was interrupted."),
+                    )
+            }
+            _ => result_item(ctx, agent, planning, None),
+        };
+        rows.push(item.into_value());
+    }
+    let mut snapshot =
+        Outcome::success("update", Some(any_agent()), json!({"results":rows,"scope":scope})).with_human(render);
+    snapshot.warnings = warnings.to_vec();
+    ctx.record_progress(snapshot);
+}
+
+fn checkpoint_active(ctx: &Context, plan: &Plan) {
+    if let Some(mut snapshot) = ctx.progress() {
+        if let Some(rows) = snapshot.data.as_mut().and_then(|data| data["results"].as_array_mut())
+            && let Some(row) = rows.iter_mut().find(|row| row["name"] == plan.before.agent.name)
+        {
+            row["message"] = json!(format!(
+                "Update interrupted while running {}; completion was not verified.",
+                plan.strategy_label()
+            ));
+        }
+        ctx.record_progress(snapshot);
+    }
 }
 
 /// Runs a batch in order.
@@ -735,8 +826,10 @@ fn update_all(ctx: &Context, scope: &str) -> Outcome {
 
     let mut results = Vec::new();
     let mut cancelled = false;
-    for (name, planning) in targets {
-        batch_target(ctx, &name, &planning, &mut cancelled, &mut results);
+    for (index, (name, planning)) in targets.iter().enumerate() {
+        checkpoint_batch(ctx, scope, &targets, &results, index, &warnings);
+        batch_target(ctx, name, planning, &mut cancelled, &mut results);
+        checkpoint_batch(ctx, scope, &targets, &results, index + 1, &warnings);
     }
 
     let data = json!({ "results": results, "scope": scope });
@@ -791,12 +884,20 @@ fn batch_target(
         return None;
     }
     let execution = match planning {
-        Planning::Planned(plan) if *cancelled || ctx.is_cancelled() => {
+        Planning::Planned(plan)
+            if plan.decision == Decision::Upgrade && (*cancelled || ctx.is_cancelled() || ctx.deadline_passed()) =>
+        {
+            if ctx.deadline_passed() {
+                ctx.mark_deadline_hit();
+            }
             *cancelled = true;
             let item = Item::new(&agent.display_name, &agent.name, "failed")
                 .set("installedVersion", installed_version(&plan.before))
                 .set("latestVersion", plan.latest_version())
-                .set("message", Some("Update was cancelled before it could start."))
+                .set(
+                    "message",
+                    Some("Update was not started because the command was interrupted."),
+                )
                 .set("strategy", Some(plan.strategy_label()));
             results.push(item.into_value());
             return None;
@@ -808,11 +909,11 @@ fn batch_target(
         }
         _ => None,
     };
-    if matches!(execution, Some(Execution::Cancelled)) {
+    if matches!(execution, Some(Execution::Cancelled | Execution::TimedOut)) {
         *cancelled = true;
     }
     let provider_failed =
-        matches!(planning, Planning::ProviderFailed { .. }) || matches!(execution, Some(Execution::ProviderFailed));
+        matches!(planning, Planning::ProviderFailed { .. }) || matches!(execution, Some(Execution::ProviderFailed(_)));
     let mut item = result_item(ctx, agent, planning, execution.as_ref());
     if provider_failed
         && item.status() == "failed"
@@ -936,8 +1037,8 @@ fn render(outcome: &Outcome, human: &mut Human) {
             human.line(&text);
         }
     }
-    if results.is_empty()
-        && let Some(error) = &outcome.error
+    if let Some(error) = &outcome.error
+        && (results.is_empty() || matches!(error.code, ErrorCode::Timeout | ErrorCode::Cancelled))
     {
         human.error_line(&error.message);
     }

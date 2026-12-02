@@ -11,6 +11,7 @@ fn slow_sandbox() -> Sandbox {
 
 #[test]
 fn timeout_reports_timeout_in_json() {
+    quantex_contract_tests::quantex_bin(); // Compilation is outside the command's deadline.
     let started = std::time::Instant::now();
     let run = slow_sandbox().run(["list", "--timeout", "300ms", "--json"]);
     assert!(started.elapsed().as_secs() < 8, "the deadline is enforced");

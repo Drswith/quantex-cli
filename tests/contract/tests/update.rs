@@ -140,6 +140,7 @@ fn a_failing_provider_command_fails_the_update() {
             "name": "codex",
             "status": "failed",
             "strategy": "managed/npm",
+            "message": "npm update failed with exit code 1: npm error fake failure for @openai/codex",
         }])
     );
 }

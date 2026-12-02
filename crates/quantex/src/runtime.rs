@@ -82,7 +82,10 @@ where
         };
         match receiver.recv_timeout(wait) {
             Ok(outcome) if !ctx.deadline_hit() => return finish(&ctx, outcome),
-            Ok(_) => return timeout(&ctx, action, target.as_ref()),
+            Ok(outcome) => {
+                ctx.record_progress(outcome);
+                return timeout(&ctx, action, target.as_ref());
+            }
             Err(RecvTimeoutError::Timeout) => {
                 let Some(deadline) = deadline else { continue };
                 if Instant::now() < deadline {
@@ -91,14 +94,16 @@ where
                 // A command that is just finishing still gets to report its own result,
                 // unless the deadline already cut part of its work short.
                 let grace = Duration::from_millis(ctx.timeout_ms.unwrap_or_default().min(250));
-                if let Ok(outcome) = receiver.recv_timeout(grace)
-                    && !ctx.deadline_hit()
-                    && outcome
-                        .error
-                        .as_ref()
-                        .is_none_or(|error| error.code != ErrorCode::Timeout)
-                {
-                    return finish(&ctx, outcome);
+                if let Ok(outcome) = receiver.recv_timeout(grace) {
+                    if !ctx.deadline_hit()
+                        && outcome
+                            .error
+                            .as_ref()
+                            .is_none_or(|error| error.code != ErrorCode::Timeout)
+                    {
+                        return finish(&ctx, outcome);
+                    }
+                    ctx.record_progress(outcome);
                 }
                 return timeout(&ctx, action, target.as_ref());
             }
@@ -132,7 +137,13 @@ fn timeout(ctx: &Context, action: &str, target: Option<&Target>) -> i32 {
 
 fn cancel(ctx: &Context, action: &str, target: Option<&Target>, error: CommandError) -> i32 {
     ctx.cancel();
-    let outcome = Outcome::failure(action, target.cloned(), error);
+    let mut outcome = ctx
+        .progress()
+        .unwrap_or_else(|| Outcome::failure(action, target.cloned(), error.clone()));
+    outcome.target = target.cloned();
+    outcome.ok = false;
+    outcome.error = Some(error);
+    outcome.exit_code = None;
     protocol::emit(ctx, &outcome);
     outcome.process_exit_code()
 }

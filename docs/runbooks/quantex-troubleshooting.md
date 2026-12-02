@@ -49,6 +49,8 @@ Then install again if you still want the agent.
 
 Each `data.results[]` entry has its own `status` and `message`. A `failed` entry for an update that ran but did not reach the target version keeps the previous version recorded. `manual-required` entries are not failures: the source is untracked, superseded (see below), or cannot be updated automatically.
 
+A nonzero updater exit includes its exit reason and a bounded diagnostic tail in the row's `message`; full updater output remains on stderr. Cursor `[unavailable]` and Antigravity manifest `unexpected EOF` are failures of the external updater request. Check the endpoint's direct and current proxy paths separately; HTTP 200 later only proves that request recovered, not that every updater request succeeded. Authentication failures need login, not a network retry. After the previous command has fully exited, inspect the affected agent and retry that agent only.
+
 ### `AGENT_PACKAGE_SUPERSEDED`
 
 The agent was installed from a package its publisher has renamed or stopped publishing, so Quantex cannot compare versions across the rename. Move to the current package:
@@ -73,6 +75,10 @@ Another Quantex process holds the agent lifecycle lock (`~/.quantex/locks/agent-
 ### `TIMEOUT` and `NETWORK_ERROR`
 
 `--timeout` bounds the whole command, including version lookups and installer runs. Version lookups use `networkTimeoutMs` from `quantex config`, with at most two retries. Use `--refresh` for a live version check; self-upgrade always checks live metadata. Failed requests leave the old cache intact but do not use it as a successful result. A self-upgrade check reports `NETWORK_ERROR` / `check-unavailable`; a managed package update reports failure when it cannot resolve the latest version. Neither result means “already up to date”.
+
+For an interrupted update, keep stdout, stderr and the final exit code from the same process. `data.results` preserves confirmed completed rows; unfinished rows are `failed` with a message saying whether their updater was running without verified completion or had not started. If interruption happened during planning, only already-known recorded targets can be listed. The command still fails with `TIMEOUT` or `CANCELLED`, even if some agents updated successfully.
+
+Bun's `Resolving dependencies` can stall inside the external package manager after Quantex's metadata lookup succeeded. A registry health check does not cover dependency resolution or package downloads. Wait for the existing session to exit, inspect unfinished agents with `quantex info <agent> --json`, verify the current proxy and hosts configuration, and retry only unresolved agents with a suitable timeout. Do not start a second batch or rerun agents whose rows already confirm success. Quantex does not replay external updaters automatically or change their proxy configuration.
 
 Quantex first uses the proxy environment for the target URL, or a direct connection when none applies. On a connection failure, HTTP 429/5xx, or a rate-limit 403, macOS detects the currently enabled system HTTP/HTTPS proxy and its actual port and retries through it. Recovery progress goes to stderr, keeping JSON stdout valid. An ordinary authentication or permission error is not retried through another proxy. Windows and Linux use the proxy environment; automatic system-proxy discovery currently applies to macOS.
 

@@ -77,6 +77,12 @@ fn a_failed_self_update_with_an_unchanged_install_is_still_a_failure() {
     assert_eq!(envelope["error"]["code"], "UPDATE_FAILED");
     assert_eq!(envelope["data"]["results"][0]["status"], "failed");
     assert!(run.stderr.contains("[unauthenticated]"), "{run:?}");
+    assert!(
+        envelope["data"]["results"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("[unauthenticated]")
+    );
     assert_eq!(sandbox.read_state(), before);
     let info = sandbox.run(["info", "cursor", "--json"]).json();
     assert_eq!(info["data"]["inspection"]["installedVersion"], "2025.10.01");
@@ -123,4 +129,62 @@ fn batch_update_continues_after_a_failed_self_updater_and_reports_both_results()
     assert_eq!(results[1]["status"], "updated");
     assert_eq!(results[1]["latestVersion"], "1.1.0");
     assert!(run.stderr.contains("[unauthenticated]"), "{run:?}");
+    assert!(
+        envelope["data"]["results"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("[unauthenticated]")
+    );
+}
+
+#[test]
+fn vendor_network_failures_are_attached_to_the_agent_result() {
+    for (name, binary, error) in [
+        ("cursor", "agent", "Error: Update failed: [unavailable]"),
+        (
+            "antigravity",
+            "agy",
+            "manifest https://updates.example/manifests/darwin_arm64.json: unexpected EOF",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.write_state(
+            &serde_json::json!({"installedAgents":{name:{"agentName":name,"installType":"script"}},"self":{}})
+                .to_string(),
+        );
+        sandbox.fake_tool(
+            binary,
+            &format!("if [ \"$1\" = update ]; then echo '{error}' >&2; exit 7; fi\necho 1.0.0"),
+            &format!("if \"%~1\"==\"update\" (\r\n echo {error} 1>&2\r\n exit /b 7\r\n)\r\necho 1.0.0"),
+        );
+        let run = sandbox.run(["update", name, "--json"]);
+        assert_eq!(run.code, 1, "{run:?}");
+        let result = run.json();
+        let row = &result["data"]["results"][0];
+        assert_eq!(row["name"], name);
+        assert_eq!(row["status"], "failed");
+        let message = row["message"].as_str().unwrap();
+        assert!(message.contains("exit code 7"), "{message}");
+        assert!(message.contains(error), "{message}");
+        assert!(run.stderr.contains(error));
+    }
+}
+
+#[test]
+fn failure_diagnostics_are_bounded_and_plain_text_while_stderr_is_preserved() {
+    let sandbox = cursor_install();
+    let noisy = format!("{}\u{1b}[31mnetwork unavailable\u{1b}[0m", "x".repeat(5000));
+    sandbox.fake_tool(
+        "agent",
+        &format!("if [ \"$1\" = update ]; then printf '%s\\n' '{noisy}' >&2; exit 1; fi\necho 1.0.0"),
+        &format!("if \"%~1\"==\"update\" (\r\n echo {noisy} 1>&2\r\n exit /b 1\r\n)\r\necho 1.0.0"),
+    );
+    let run = sandbox.run(["update", "cursor", "--json"]);
+    assert_eq!(run.code, 1, "{run:?}");
+    let envelope = run.json();
+    let message = envelope["data"]["results"][0]["message"].as_str().unwrap();
+    assert!(message.ends_with("network unavailable"), "{message}");
+    assert!(message.chars().count() < 1200);
+    assert!(!message.contains('\u{1b}'));
+    assert!(run.stderr.contains(&noisy));
 }

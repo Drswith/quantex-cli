@@ -1,7 +1,7 @@
 //! Package managers and installers: availability, presence probes, and the commands
 //! that install, update, and uninstall a provider target.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -367,7 +367,8 @@ pub fn run_mutation(ctx: &Context, argv: &[String], description: &str) -> Result
 }
 
 /// Like [`run_mutation`], but in human mode the output is held back and written to
-/// stderr only when the command fails, so a routine step stays one line.
+/// stderr only when the command fails, so a routine step stays one line. Failures
+/// include a bounded diagnostic tail for update result rows in either output mode.
 pub fn run_collapsed_mutation(ctx: &Context, argv: &[String], description: &str) -> Result<(), MutationFailure> {
     run_provider_command(ctx, argv, description, true)
 }
@@ -395,8 +396,13 @@ fn run_provider_command(
     command.args(args).stdin(Stdio::null());
     let mut held = None;
     if ctx.output_mode.is_structured() {
-        command.stdout(std::io::stderr());
-        command.stderr(Stdio::inherit());
+        if collapse {
+            let (reader, writer) = std::io::pipe().map_err(failed)?;
+            command.stdout(writer.try_clone().map_err(failed)?).stderr(writer);
+            held = Some(reader);
+        } else {
+            command.stdout(std::io::stderr()).stderr(Stdio::inherit());
+        }
         // With no terminal involved, its own group lets a timeout stop what `curl | bash`
         // started. In human mode it stays in the terminal's group: installers prompt on
         // `/dev/tty`, and Ctrl-C reaches the whole group.
@@ -420,16 +426,79 @@ fn run_provider_command(
     drop(command);
     let mut child = spawned.map_err(failed)?;
     process::track(child.id());
-    let output = held.map(|reader| process::read_in_background(Some(Box::new(reader))));
-    let result = wait_for_mutation(ctx, &mut child, description);
+    let structured = ctx.output_mode.is_structured();
+    let output = held.map(|reader| {
+        if structured {
+            stream_mutation_output(reader)
+        } else {
+            process::read_in_background(Some(Box::new(reader)))
+        }
+    });
+    let mut result = wait_for_mutation(ctx, &mut child, description);
     process::untrack(child.id());
-    if result.is_err()
-        && let Some(output) = output
-    {
+    if let Some(output) = output {
         let bytes = output.recv_timeout(process::READER_GRACE).unwrap_or_default();
-        let _ = std::io::stderr().write_all(&bytes);
+        if result.is_err() && !structured {
+            let _ = std::io::stderr().write_all(&bytes);
+        }
+        if let Err(MutationFailure::Failed(reason)) = &mut result {
+            let detail = diagnostic_tail(&bytes);
+            if !detail.is_empty() {
+                reason.push_str(": ");
+                reason.push_str(&detail);
+            }
+        }
     }
     result
+}
+
+/// Preserve live stderr while keeping only a bounded tail for the per-agent failure.
+fn stream_mutation_output(mut reader: std::io::PipeReader) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut buffer = [0; 4096];
+        while let Ok(n) = reader.read(&mut buffer) {
+            if n == 0 {
+                break;
+            }
+            let _ = std::io::stderr().write_all(&buffer[..n]);
+            tail.extend_from_slice(&buffer[..n]);
+            if tail.len() > 4096 {
+                tail.drain(..tail.len() - 4096);
+            }
+        }
+        let _ = sender.send(tail);
+    });
+    receiver
+}
+
+fn diagnostic_tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]);
+    // Strip ANSI CSI sequences and control characters; keep a short readable tail.
+    let mut clean = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else if !c.is_control() || matches!(c, '\n' | '\r' | '\t') {
+            clean.push(c);
+        }
+    }
+    let tail: String = clean
+        .chars()
+        .rev()
+        .take(1024)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    tail.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn wait_for_mutation(ctx: &Context, child: &mut Child, description: &str) -> Result<(), MutationFailure> {

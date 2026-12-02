@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::protocol::{CommandError, ErrorCode, OutputMode};
+use crate::protocol::{CommandError, ErrorCode, Outcome, OutputMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
@@ -67,6 +67,7 @@ pub struct Context {
     freshness: Mutex<Option<Freshness>>,
     cancelled: AtomicBool,
     deadline_hit: AtomicBool,
+    progress: Mutex<Option<Outcome>>,
 }
 
 impl Context {
@@ -108,6 +109,7 @@ impl Context {
             freshness: Mutex::new(None),
             cancelled: AtomicBool::new(false),
             deadline_hit: AtomicBool::new(false),
+            progress: Mutex::new(None),
         })
     }
 
@@ -164,7 +166,7 @@ impl Context {
     }
 
     /// Records that work was cut short by `--timeout`, so the command reports `TIMEOUT`
-    /// instead of a partial result.
+    /// instead of treating partial work as a completed command.
     pub fn mark_deadline_hit(&self) {
         self.deadline_hit.store(true, Ordering::SeqCst);
     }
@@ -175,6 +177,18 @@ impl Context {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// A command-owned snapshot suitable for reporting if execution is interrupted.
+    pub fn record_progress(&self, outcome: Outcome) {
+        let mut progress = self.progress.lock().unwrap();
+        if !self.is_cancelled() {
+            *progress = Some(outcome);
+        }
+    }
+
+    pub fn progress(&self) -> Option<Outcome> {
+        self.progress.lock().unwrap().clone()
     }
 
     pub fn cancel(&self) {
