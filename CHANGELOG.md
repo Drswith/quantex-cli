@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.0-beta.12](https://github.com/Drswith/quantex-cli/releases/tag/v2.0.0-beta.12)
+
+### Fixed
+
+* Agent update failures retain the updater's exit reason and a bounded, plain-text diagnostic summary in each result, including Cursor unavailable/authentication errors and Antigravity download errors. Full updater output remains on stderr.
+* Timed-out or cancelled updates preserve completed results and identify interrupted and not-yet-started agents instead of discarding the entire batch. Later updaters do not start after the deadline, and Quantex does not automatically replay the batch. The existing `TIMEOUT`/`CANCELLED` errors and exit codes are preserved.
+
 ## [2.0.0-beta.11](https://github.com/Drswith/quantex-cli/releases/tag/v2.0.0-beta.11)
 
 ### Fixed
