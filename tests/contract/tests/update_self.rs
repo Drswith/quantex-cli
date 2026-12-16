@@ -188,3 +188,36 @@ fn failure_diagnostics_are_bounded_and_plain_text_while_stderr_is_preserved() {
     assert!(!message.contains('\u{1b}'));
     assert!(run.stderr.contains(&noisy));
 }
+
+#[cfg(unix)]
+#[test]
+fn missing_cursor_version_retries_only_the_probe() {
+    for recover in [true, false] {
+        let sandbox = cursor_install();
+        sandbox.fake_tool(
+            "agent",
+            r#"
+if [ "$1" = update ]; then echo update >> "$HOME/calls"; exit 0; fi
+echo probe >> "$HOME/calls"
+if [ -f "$HOME/recover" ] && [ -f "$HOME/tried" ]; then echo 2026.12.10-bbb5732; exit 0; fi
+touch "$HOME/tried"
+exit 1"#,
+            "",
+        );
+        if recover {
+            std::fs::write(sandbox.home().join("recover"), "").unwrap();
+        }
+        let run = sandbox.run(["update", "--all", "--managed", "--json"]);
+        let row = &run.json()["data"]["results"][0];
+        let calls = std::fs::read_to_string(sandbox.home().join("calls")).unwrap();
+        if recover {
+            assert_eq!(row["status"], "up-to-date", "{run:?}");
+            assert_eq!(calls, "probe\nprobe\nupdate\nprobe\n");
+        } else {
+            assert_eq!(run.code, 1, "{run:?}");
+            assert_eq!(row["status"], "failed");
+            assert!(row["message"].as_str().unwrap().contains("version is unknown"));
+            assert_eq!(calls, "probe\nprobe\n");
+        }
+    }
+}

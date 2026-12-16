@@ -24,6 +24,7 @@ enum Blocked {
     Untracked,
     UnknownSource,
     MigrationRequired,
+    VersionUnknown,
     ManualRequired,
 }
 
@@ -150,7 +151,7 @@ fn plan(ctx: &Context, name: &str, state: &State) -> Planning {
     let Some(agent) = catalog::find(name) else {
         return Planning::UnknownAgent;
     };
-    let before = lifecycle::observe_lifecycle(ctx, agent, state);
+    let mut before = lifecycle::observe_lifecycle(ctx, agent, state);
     if ctx.is_cancelled() {
         return Planning::Cancelled { before };
     }
@@ -176,6 +177,21 @@ fn plan(ctx: &Context, name: &str, state: &State) -> Planning {
         }
         Status::TimedOut => return Planning::TimedOut { before },
     };
+    if tracked_unmanaged(&before)
+        && agent.self_update.is_some()
+        && before.executable.version.is_none()
+        && !ctx.deadline_passed()
+        && let Some(path) = before.executable.path.as_deref()
+    {
+        before.executable.version = probe::probe_version(ctx, agent, Some(path));
+        if ctx.is_cancelled() {
+            return Planning::Cancelled { before };
+        }
+        if ctx.deadline_passed() {
+            ctx.mark_deadline_hit();
+            return Planning::TimedOut { before };
+        }
+    }
     // Package renames and incompatible major upgrades require an explicit migration.
     if let Some(warning) =
         observe::migration_warning(agent, before.installed.as_ref(), before.executable.version.as_deref())
@@ -196,7 +212,7 @@ fn plan(ctx: &Context, name: &str, state: &State) -> Planning {
             );
             return Planning::Blocked {
                 before,
-                category: Blocked::ManualRequired,
+                category: Blocked::VersionUnknown,
                 reason,
             };
         };
@@ -458,7 +474,9 @@ fn result_item(ctx: &Context, agent: &Agent, planning: &Planning, execution: Opt
                     Blocked::Untracked => ("manual-required", untracked_message(agent)),
                     Blocked::ManualRequired => ("manual-required", manual_message(agent)),
                     Blocked::MigrationRequired => ("manual-required", reason.clone()),
-                    Blocked::NotInstalled | Blocked::StaleState | Blocked::UnknownSource => ("failed", reason.clone()),
+                    Blocked::VersionUnknown | Blocked::NotInstalled | Blocked::StaleState | Blocked::UnknownSource => {
+                        ("failed", reason.clone())
+                    }
                 };
                 Item::new(display, name, status)
                     .set("installedVersion", installed)
