@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.0-beta.13](https://github.com/Drswith/quantex-cli/releases/tag/v2.0.0-beta.13)
+
+### Fixed
+
+* Failed agent version probes now report diagnostics on stderr. Cursor can recover its version from the active installation directory when its version command fails.
+* Script self-updates retry an unknown version once within the deadline. If the version remains unknown, Quantex reports a failed check and skips the updater instead of suggesting manual management.
+
 ## [2.0.0-beta.12](https://github.com/Drswith/quantex-cli/releases/tag/v2.0.0-beta.12)
 
 ### Fixed

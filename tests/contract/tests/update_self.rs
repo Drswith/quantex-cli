@@ -221,3 +221,31 @@ exit 1"#,
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn cursor_fallback_uses_only_the_active_installation() {
+    use std::fs;
+    let sandbox = cursor_install();
+    let root = sandbox.home().join(".local/share/cursor-agent/versions");
+    let link = sandbox.bin_dir().join("agent");
+    fs::create_dir_all(root.join("2027.01.01-1234567")).unwrap();
+    for version in ["invalid-1234567", "2026.12.10-bbb5732"] {
+        let dir = root.join(version);
+        fs::create_dir_all(&dir).unwrap();
+        fs::remove_file(&link).unwrap();
+        let tool = sandbox.fake_tool("agent", "echo probe-error >&2; exit 7", "");
+        fs::rename(tool, dir.join("cursor-agent")).unwrap();
+        std::os::unix::fs::symlink(dir.join("cursor-agent"), &link).unwrap();
+        let run = sandbox.run(["update", "cursor", "--dry-run", "--json"]);
+        assert!(run.stderr.contains("exit code 7 probe-error"), "{run:?}");
+        let row = &run.json()["data"]["results"][0];
+        if version.starts_with("invalid") {
+            assert_eq!(row["status"], "failed");
+        } else {
+            assert_eq!(row["installedVersion"], version);
+            assert_eq!(row["status"], "planned");
+            assert!(run.stderr.contains("active installation directory"));
+        }
+    }
+}

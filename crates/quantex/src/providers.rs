@@ -473,7 +473,7 @@ fn stream_mutation_output(mut reader: std::io::PipeReader) -> std::sync::mpsc::R
     receiver
 }
 
-fn diagnostic_tail(bytes: &[u8]) -> String {
+pub(crate) fn diagnostic_tail(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]);
     // Strip ANSI CSI sequences and control characters; keep a short readable tail.
     let mut clean = String::new();

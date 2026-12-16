@@ -167,14 +167,64 @@ pub fn probe_version(ctx: &Context, agent: &Agent, executable: Option<&Path>) ->
     let budget = ctx
         .remaining()
         .map_or(VERSION_PROBE_BUDGET, |left| left.min(VERSION_PROBE_BUDGET));
-    let output = process::run_captured(&program_path, args, Some(budget)).ok()?;
-    if output.timed_out && ctx.deadline_passed() {
-        ctx.mark_deadline_hit();
-    }
-    if !output.success() {
+    let failure = match process::run_captured(&program_path, args, Some(budget)) {
+        Err(error) => format!("could not run: {error}"),
+        Ok(output) if output.timed_out => {
+            if ctx.deadline_passed() {
+                ctx.mark_deadline_hit();
+            }
+            format!("timed out after {}ms", budget.as_millis())
+        }
+        Ok(output) if !output.success() => {
+            let status = output
+                .code
+                .map_or_else(|| "terminated by signal".into(), |code| format!("exit code {code}"));
+            let detail = if output.stderr.trim().is_empty() {
+                output.stdout
+            } else {
+                output.stderr
+            };
+            format!("{status} {}", crate::providers::diagnostic_tail(detail.as_bytes()))
+        }
+        Ok(output) => {
+            if let Some(version) = parse_version_output(&output.stdout).or_else(|| parse_version_output(&output.stderr))
+            {
+                return Some(version);
+            }
+            "empty output".into()
+        }
+    };
+    eprintln!(
+        "quantex: {} version probe ({} {}) failed: {}",
+        agent.name,
+        program_path.display(),
+        args.join(" "),
+        failure.trim()
+    );
+    if agent.name != "cursor" || ctx.is_cancelled() || ctx.deadline_passed() {
         return None;
     }
-    parse_version_output(&output.stdout).or_else(|| parse_version_output(&output.stderr))
+    // Only the active launcher identifies the installed build. Older builds can coexist.
+    let path = std::fs::canonicalize(&program_path).ok()?;
+    let dir = path.parent()?;
+    let root = ctx.home.join(".local/share/cursor-agent/versions");
+    if path.file_name()? != "cursor-agent" || dir.parent()? != std::fs::canonicalize(root).ok()? {
+        return None;
+    }
+    let version = dir.file_name()?.to_str()?;
+    let (date, hash) = version.split_once('-')?;
+    if date.len() != 10
+        || !date.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'.',
+            _ => b.is_ascii_digit(),
+        })
+        || !(7..=40).contains(&hash.len())
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    eprintln!("quantex: cursor using active installation directory version {version}");
+    Some(version.to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
