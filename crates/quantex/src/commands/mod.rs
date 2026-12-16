@@ -64,7 +64,8 @@ pub fn dispatch(ctx: Arc<Context>, invocation: Invocation) -> i32 {
                 (Some(agent), false) => Target::agent(agent),
                 _ => Target::new(crate::protocol::TargetKind::Agent, None::<String>),
             };
-            runtime::execute(ctx, "update", Some(target), move |ctx| {
+            let timeout = if all { None } else { ctx.timeout_ms };
+            runtime::execute_with_timeout(ctx, "update", Some(target), timeout, move |ctx| {
                 update::update(ctx, agent.as_deref(), all, managed)
             })
         }

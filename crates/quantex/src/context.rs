@@ -2,8 +2,8 @@
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{CommandError, ErrorCode, Outcome, OutputMode};
@@ -50,7 +50,7 @@ impl GlobalArgs {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Context {
     pub output_mode: OutputMode,
     pub color_mode: ColorMode,
@@ -64,10 +64,10 @@ pub struct Context {
     pub timeout_ms: Option<u64>,
     pub home: PathBuf,
     started: Instant,
-    freshness: Mutex<Option<Freshness>>,
-    cancelled: AtomicBool,
-    deadline_hit: AtomicBool,
-    progress: Mutex<Option<Outcome>>,
+    freshness: Arc<Mutex<Option<Freshness>>>,
+    cancelled: Arc<AtomicBool>,
+    deadline_hit: Arc<AtomicBool>,
+    progress: Arc<Mutex<Option<Outcome>>>,
 }
 
 impl Context {
@@ -106,10 +106,10 @@ impl Context {
             timeout_ms,
             home: home_dir(),
             started: Instant::now(),
-            freshness: Mutex::new(None),
-            cancelled: AtomicBool::new(false),
-            deadline_hit: AtomicBool::new(false),
-            progress: Mutex::new(None),
+            freshness: Arc::default(),
+            cancelled: Arc::default(),
+            deadline_hit: Arc::default(),
+            progress: Arc::default(),
         })
     }
 
@@ -147,6 +147,16 @@ impl Context {
                 stale_after: std::cmp::min(current.stale_after, next.stale_after),
             },
         });
+    }
+
+    /// Share cancellation, progress and metadata. Only this agent's own work
+    /// counts against its deadline, including time already spent planning.
+    pub fn for_agent(&self, spent: Duration) -> Self {
+        Self {
+            started: Instant::now() - spent,
+            deadline_hit: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// When `--timeout` expires, if one was given.

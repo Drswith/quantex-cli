@@ -159,7 +159,7 @@ The contract an agent can rely on:
 - With `--json`, stdout carries only the envelope. Logs, warnings, prompts, and installer and agent output go to stderr.
 - `--non-interactive` never prompts (a needed confirmation becomes `INTERACTION_REQUIRED`); `--yes` accepts prompts; `--quiet` silences informational output.
 - `--dry-run` reports what `install`, `update`, `uninstall`, `exec`, and `upgrade` would do, without doing it.
-- `--timeout <duration>` (`500ms`, `30s`, `2m`) bounds a command; `--refresh` skips the version cache.
+- `--timeout <duration>` (`500ms`, `30s`, `2m`) applies per agent for `update --all` and per command otherwise; `--refresh` skips the version cache.
 - `install`, `update`, and `uninstall` can be retried: one that has nothing left to do succeeds without changes.
 
 | Exit code | Meaning |

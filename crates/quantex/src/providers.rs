@@ -395,31 +395,29 @@ fn run_provider_command(
     let mut command: Command = process::command_for(&path);
     command.args(args).stdin(Stdio::null());
     let mut held = None;
-    if ctx.output_mode.is_structured() {
-        if collapse {
-            let (reader, writer) = std::io::pipe().map_err(failed)?;
-            command.stdout(writer.try_clone().map_err(failed)?).stderr(writer);
-            held = Some(reader);
-        } else {
-            command.stdout(std::io::stderr()).stderr(Stdio::inherit());
-        }
-        // With no terminal involved, its own group lets a timeout stop what `curl | bash`
-        // started. In human mode it stays in the terminal's group: installers prompt on
-        // `/dev/tty`, and Ctrl-C reaches the whole group.
-        // shortcut: a human-mode `--timeout` stops only the shell; walk the process tree
-        // if human runs with a timeout leave installers behind.
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-    } else if collapse {
+    if collapse {
         // One pipe for both streams keeps the output in the order it was written.
         let (reader, writer) = std::io::pipe().map_err(failed)?;
         command.stdout(writer.try_clone().map_err(failed)?).stderr(writer);
         held = Some(reader);
+    } else if ctx.output_mode.is_structured() {
+        command.stdout(std::io::stderr()).stderr(Stdio::inherit());
     } else {
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+    // A timed updater must not leave descendants running alongside the next agent.
+    // Interactive installers still need the terminal's foreground process group.
+    #[cfg(unix)]
+    if ctx.output_mode.is_structured() || (collapse && ctx.timeout_ms.is_some()) {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    if ctx.is_cancelled() {
+        return Err(MutationFailure::Cancelled);
+    }
+    if ctx.deadline_passed() {
+        ctx.mark_deadline_hit();
+        return Err(MutationFailure::TimedOut);
     }
     let spawned = command.spawn();
     // The command holds the pipe's write ends; the reader sees EOF only once it is gone.

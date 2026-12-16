@@ -3,6 +3,8 @@
 //! Each target is observed, planned against its confirmed recorded source, executed
 //! under the lifecycle lock, and verified by a fresh observation.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{self, Agent, Provider};
@@ -454,7 +456,10 @@ fn untracked_message(agent: &Agent) -> String {
 }
 
 fn timed_out_message(ctx: &Context) -> String {
-    format!("Update timed out after {}ms.", ctx.timeout_ms.unwrap_or_default())
+    match ctx.timeout_ms {
+        Some(ms) => format!("Update timed out after {ms}ms."),
+        None => "Update timed out.".into(),
+    }
 }
 
 const CANCELLED_MESSAGE: &str = "Update was cancelled before it could complete.";
@@ -488,7 +493,14 @@ fn result_item(ctx: &Context, agent: &Agent, planning: &Planning, execution: Opt
                 .set("strategy", provider),
             Planning::TimedOut { .. } => Item::new(display, name, "failed")
                 .set("installedVersion", installed)
-                .set("message", Some(timed_out_message(ctx)))
+                .set(
+                    "message",
+                    Some(if ctx.deadline_passed() {
+                        timed_out_message(ctx)
+                    } else {
+                        "Provider observation timed out.".into()
+                    }),
+                )
                 .set("strategy", provider),
             _ => Item::new(display, name, "failed")
                 .set("installedVersion", installed)
@@ -619,7 +631,14 @@ fn update_single(ctx: &Context, agent: &'static Agent) -> Outcome {
         Ok(planning) => planning,
         Err(outcome) => return outcome,
     };
-    checkpoint_batch(ctx, "single", &[(agent.name.clone(), planning.clone())], &[], 0, &[]);
+    checkpoint_batch(
+        ctx,
+        "single",
+        &[(agent.name.clone(), planning.clone(), Duration::ZERO)],
+        &[],
+        0,
+        &[],
+    );
     let execution = match &planning {
         Planning::Planned(plan) => Some(execute(ctx, plan)),
         _ => None,
@@ -708,8 +727,10 @@ fn catalog_only_absent(planning: &Planning) -> bool {
     planning.before().is_some_and(|before| before.status == Status::Absent)
 }
 
+type BatchPlan = (String, Planning, Duration);
+
 /// Plans every batch target. Planning only reads, so targets are observed at once.
-fn plan_all(ctx: &Context, scope: &str) -> Result<Vec<(String, Planning)>, Outcome> {
+fn plan_all(ctx: &Context, scope: &str) -> Result<Vec<BatchPlan>, Outcome> {
     let state = store::load_state(&ctx.quantex_dir())
         .map_err(|error| Outcome::failure("update", Some(any_agent()), error.into_command_error()))?;
     let mut names: Vec<String> = if scope == "managed" {
@@ -728,19 +749,30 @@ fn plan_all(ctx: &Context, scope: &str) -> Result<Vec<(String, Planning)>, Outco
             .filter_map(|name| catalog::find(name))
             .collect(),
     );
-    let planned: Vec<(String, Planning)> = std::thread::scope(|threads| {
+    let planned: Vec<BatchPlan> = std::thread::scope(|threads| {
         let handles: Vec<_> = names
             .iter()
             .map(|name| {
                 let state = &state;
-                threads.spawn(move || (name.clone(), plan(ctx, name, state)))
+                threads.spawn(move || {
+                    let start = Instant::now();
+                    let agent_ctx = ctx.for_agent(Duration::ZERO);
+                    let mut planning = plan(&agent_ctx, name, state);
+                    if (agent_ctx.deadline_hit() || agent_ctx.deadline_passed())
+                        && let Some(before) = planning.before()
+                        && before.status != Status::Absent
+                    {
+                        planning = Planning::TimedOut { before: before.clone() };
+                    }
+                    (name.clone(), planning, start.elapsed())
+                })
             })
             .collect();
         handles.into_iter().map(|handle| handle.join().unwrap()).collect()
     });
     Ok(planned
         .into_iter()
-        .filter(|(_, planning)| !catalog_only_absent(planning))
+        .filter(|(_, planning, _)| !catalog_only_absent(planning))
         .collect())
 }
 
@@ -765,13 +797,13 @@ fn checkpoint_planning(ctx: &Context, scope: &str, agents: Vec<&Agent>) {
 fn checkpoint_batch(
     ctx: &Context,
     scope: &str,
-    targets: &[(String, Planning)],
+    targets: &[BatchPlan],
     completed: &[Value],
     next: usize,
     warnings: &[Warning],
 ) {
     let mut rows = completed.to_vec();
-    for (name, planning) in &targets[next..] {
+    for (name, planning, _) in &targets[next..] {
         let Some(agent) = catalog::find(name) else { continue };
         if matches!(
             planning,
@@ -826,7 +858,7 @@ fn update_all(ctx: &Context, scope: &str) -> Outcome {
     };
 
     let mut warnings = Vec::new();
-    for (name, planning) in &targets {
+    for (name, planning, _) in &targets {
         let Planning::Blocked { before, category, .. } = planning else {
             continue;
         };
@@ -844,9 +876,14 @@ fn update_all(ctx: &Context, scope: &str) -> Outcome {
 
     let mut results = Vec::new();
     let mut cancelled = false;
-    for (index, (name, planning)) in targets.iter().enumerate() {
+    let mut timed_out = false;
+    for (index, (name, planning, spent)) in targets.iter().enumerate() {
         checkpoint_batch(ctx, scope, &targets, &results, index, &warnings);
-        batch_target(ctx, name, planning, &mut cancelled, &mut results);
+        let agent_ctx = ctx.for_agent(*spent);
+        let execution = batch_target(&agent_ctx, name, planning, &mut cancelled, &mut results);
+        // Provider probes also have an internal limit, independent of --timeout.
+        timed_out |= matches!(execution, Some(Execution::TimedOut))
+            || (matches!(planning, Planning::TimedOut { .. }) && agent_ctx.deadline_passed());
         checkpoint_batch(ctx, scope, &targets, &results, index + 1, &warnings);
     }
 
@@ -859,6 +896,14 @@ fn update_all(ctx: &Context, scope: &str) -> Outcome {
                 ErrorCode::Cancelled,
                 "Update was cancelled before all agents could be updated.",
             ),
+        )
+        .with_data(data)
+    } else if timed_out {
+        Outcome::failure(
+            "update",
+            Some(any_agent()),
+            CommandError::new(ErrorCode::Timeout, "One or more agent updates timed out.")
+                .details(json!({"timeoutMs":ctx.timeout_ms})),
         )
         .with_data(data)
     } else if results
@@ -902,12 +947,7 @@ fn batch_target(
         return None;
     }
     let execution = match planning {
-        Planning::Planned(plan)
-            if plan.decision == Decision::Upgrade && (*cancelled || ctx.is_cancelled() || ctx.deadline_passed()) =>
-        {
-            if ctx.deadline_passed() {
-                ctx.mark_deadline_hit();
-            }
+        Planning::Planned(plan) if plan.decision == Decision::Upgrade && (*cancelled || ctx.is_cancelled()) => {
             *cancelled = true;
             let item = Item::new(&agent.display_name, &agent.name, "failed")
                 .set("installedVersion", installed_version(&plan.before))
@@ -920,14 +960,23 @@ fn batch_target(
             results.push(item.into_value());
             return None;
         }
-        Planning::Planned(plan) => Some(execute(ctx, plan)),
+        Planning::Planned(plan) => {
+            let result = execute(ctx, plan);
+            Some(
+                if ctx.deadline_hit() || (plan.decision == Decision::Upgrade && ctx.deadline_passed()) {
+                    Execution::TimedOut
+                } else {
+                    result
+                },
+            )
+        }
         Planning::Cancelled { .. } => {
             *cancelled = true;
             None
         }
         _ => None,
     };
-    if matches!(execution, Some(Execution::Cancelled | Execution::TimedOut)) {
+    if matches!(execution, Some(Execution::Cancelled)) {
         *cancelled = true;
     }
     let provider_failed =

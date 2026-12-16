@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0-beta.14](https://github.com/Drswith/quantex-cli/releases/tag/v2.0.0-beta.14)
+
+### Fixed
+
+* `update --all` now gives each agent its own `--timeout` budget across planning, updating and verification. A stalled updater no longer skips later agents. The batch reports all results and exits 10 if any budget expired. Cancelling still stops the whole batch. [#769](https://github.com/Drswith/quantex-cli/issues/769)
+
 ## [2.0.0-beta.13](https://github.com/Drswith/quantex-cli/releases/tag/v2.0.0-beta.13)
 
 ### Fixed

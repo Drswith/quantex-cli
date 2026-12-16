@@ -57,13 +57,28 @@ pub fn execute<F>(ctx: Arc<Context>, action: &str, target: Option<Target>, work:
 where
     F: FnOnce(&Context) -> Outcome + Send + 'static,
 {
+    let timeout = ctx.timeout_ms;
+    execute_with_timeout(ctx, action, target, timeout, work)
+}
+
+/// Batches leave the outer watchdog disabled while retaining signal handling.
+pub fn execute_with_timeout<F>(
+    ctx: Arc<Context>,
+    action: &str,
+    target: Option<Target>,
+    timeout_ms: Option<u64>,
+    work: F,
+) -> i32
+where
+    F: FnOnce(&Context) -> Outcome + Send + 'static,
+{
     let (sender, receiver) = mpsc::channel();
     let worker_ctx = Arc::clone(&ctx);
     std::thread::spawn(move || {
         let outcome = work(&worker_ctx);
         let _ = sender.send(outcome);
     });
-    let deadline = ctx.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     loop {
         if let Some(signal) = take_signal() {
             return cancel(

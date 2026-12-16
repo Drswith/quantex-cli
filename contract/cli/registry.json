@@ -49,7 +49,7 @@
     {
       "id": "timeout",
       "flags": "--timeout <duration>",
-      "description": "Abort a command after the given duration, e.g. 500ms, 30s, 5m",
+      "description": "Time limit per agent for update --all, otherwise per command (e.g. 500ms, 30s, 5m)",
       "value": "string"
     }
   ],

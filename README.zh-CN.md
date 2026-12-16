@@ -159,7 +159,7 @@ agent 可以依赖的契约：
 - 使用 `--json` 时 stdout 只输出信封；日志、警告、提示以及安装器和 agent 的输出都走 stderr。
 - `--non-interactive` 从不提示（需要确认时返回 `INTERACTION_REQUIRED`）；`--yes` 自动确认；`--quiet` 关闭提示性输出。
 - `--dry-run` 报告 `install`、`update`、`uninstall`、`exec`、`upgrade` 将会做什么，但不执行。
-- `--timeout <时长>`（`500ms`、`30s`、`2m`）限制命令时长；`--refresh` 跳过版本缓存。
+- `--timeout <时长>`（`500ms`、`30s`、`2m`）在 `update --all` 中按每个 agent 独立计时，单项超时后继续更新其余 agent。其他命令按整条命令计时。`--refresh` 跳过版本缓存。
 - `install`、`update`、`uninstall` 都可以重试：已经没有事要做时直接成功，不做改动。
 
 | 退出码 | 含义 |
